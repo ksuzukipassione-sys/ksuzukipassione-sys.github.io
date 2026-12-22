@@ -4,15 +4,23 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>連続スキャン登録</title>
-  <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
+  <!-- バージョンを固定(勝手に新しい版に変わって動きが変わるのを防ぐ) -->
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" type="text/javascript"></script>
   <style>
-    body { font-family: Arial, sans-serif; padding: 16px; font-size: 16px; }
+    body { font-family: Arial, sans-serif; padding: 16px; font-size: 16px; transition: background-color 0.2s; }
     label { display: block; margin-top: 12px; font-weight: bold; }
     input, select { width: 100%; padding: 10px; font-size: 18px; margin-top: 4px; box-sizing: border-box; }
     button { width: 100%; padding: 14px; font-size: 18px; margin-top: 16px; }
     #count { margin-top: 16px; font-size: 20px; font-weight: bold; text-align: center; }
-    #status { margin-top: 8px; text-align: center; color: #666; }
+    #status { margin-top: 8px; text-align: center; color: #666; font-size: 18px; }
+    #hint { margin-top: 6px; font-size: 14px; color: #888; text-align: center; }
+    #zoomBox { margin-top: 8px; }
+    #failBox { margin-top: 16px; padding: 10px; border: 2px solid #c62828; border-radius: 6px; }
+    #failBox h3 { margin: 0 0 6px; color: #c62828; font-size: 16px; }
+    #failList { font-size: 14px; margin: 0; padding-left: 18px; }
     .hidden { display: none; }
+    .flash-ok { background-color: #c8e6c9; }
+    .flash-ng { background-color: #ffcdd2; }
   </style>
 </head>
 <body>
@@ -25,7 +33,7 @@
   </select>
 
   <label>担当者</label>
-  <input id="staff" placeholder="担当者名">
+  <input id="staff" placeholder="担当者名" onchange="saveStaff()">
 
   <div id="warehouseFields">
     <label>倉庫</label>
@@ -41,13 +49,23 @@
     <input id="location" placeholder="棚番号・パレットIDなど">
   </div>
 
+  <div id="shipToFields" class="hidden">
+    <label>出荷先(任意・空欄でも登録できます)</label>
+    <input id="shipTo" placeholder="例:〇〇商店">
+  </div>
+
   <label>予定数(任意・消化時の照合用)</label>
   <input id="expected" type="number" placeholder="例:36">
 
-  <button onclick="loadDay()">本日の入荷データを読み込む</button>
+  <button onclick="loadDay()" id="loadDayBtn">本日の入荷データを読み込む</button>
 
   <button onclick="toggleScanner()" id="scanBtn">📷 カメラでスキャン開始</button>
   <div id="reader" style="width:100%; margin-top:10px;"></div>
+  <div id="zoomBox" class="hidden">
+    <label>ズーム(読めない時は上げて、QRから20〜30cm離す)</label>
+    <select id="zoom" onchange="applyZoom(parseFloat(this.value))"></select>
+  </div>
+  <div id="hint">読めない時は、QRから20〜30cmほど離してください</div>
 
   <label>ロットID(手入力も可能)</label>
   <input id="lotId" placeholder="スキャンまたは手入力" onkeydown="if(event.key==='Enter'){lookup();}">
@@ -63,6 +81,12 @@
   <div id="status"></div>
   <div id="count">本日の処理件数:<span id="counter">0</span>件</div>
 
+  <div id="failBox" class="hidden">
+    <h3>⚠ 登録できなかったロット(<span id="failCount">0</span>件)</h3>
+    <ul id="failList"></ul>
+    <button onclick="retryFailed()">まとめて再送信</button>
+  </div>
+
 <script>
   var API_URL = 'https://script.google.com/macros/s/AKfycbwSyvuE3jePOvhHZkB4t7Dc7Y--h3XcAAdIs-yXvyAy225D8tvyQyvFOzbEalS9zSik/exec';
 
@@ -74,65 +98,190 @@
   var lastScanTime = 0;
   var dayItems = {};
   var dayLoaded = false;
-  var registeredIds = {};
+  var doneKeys = {};     // このページで登録済みの「作業内容|ロットID」
+  var pendingKeys = {};  // 送信中の「作業内容|ロットID」
+  var failed = [];       // 送信に失敗した登録内容
+  var audioCtx = null;
+  var zoomFeature = null;
+
+  // ---------- 起動時 ----------
+  (function init() {
+    try {
+      var saved = localStorage.getItem('scanStaff');
+      if (saved) document.getElementById('staff').value = saved;
+    } catch (e) {}
+    onActionChange();
+  })();
+
+  function saveStaff() {
+    try { localStorage.setItem('scanStaff', document.getElementById('staff').value.trim()); } catch (e) {}
+  }
+
+  function setStatus(text) {
+    document.getElementById('status').innerText = text;
+  }
 
   function onActionChange() {
     var action = document.getElementById('action').value;
     document.getElementById('warehouseFields').classList.toggle('hidden', action === '消化');
+    document.getElementById('shipToFields').classList.toggle('hidden', action !== '消化');
+    document.getElementById('loadDayBtn').classList.toggle('hidden', action !== '入荷');
+    document.getElementById('editFields').classList.add('hidden');
+  }
+
+  // ---------- 読み取り成功・失敗の合図(音+画面の色) ----------
+  function feedback(ok) {
+    var cls = ok ? 'flash-ok' : 'flash-ng';
+    document.body.classList.add(cls);
+    setTimeout(function() { document.body.classList.remove(cls); }, 300);
+    try {
+      if (!audioCtx) return;
+      var osc = audioCtx.createOscillator();
+      var gain = audioCtx.createGain();
+      osc.frequency.value = ok ? 1200 : 300;
+      gain.gain.value = 0.15;
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + (ok ? 0.12 : 0.35));
+    } catch (e) {}
+    try { if (navigator.vibrate) navigator.vibrate(ok ? 80 : [80, 60, 80]); } catch (e) {}
+  }
+
+  // ---------- 作業前の入力チェック ----------
+  function checkRequired() {
+    var action = document.getElementById('action').value;
+    if (!document.getElementById('staff').value.trim()) {
+      return '担当者名を入力してください';
+    }
+    if (action === '移動') {
+      if (!document.getElementById('warehouse').value) return '移動先の倉庫を選択してください';
+      if (!document.getElementById('location').value.trim()) return '移動先のロケーションを入力してください';
+    }
+    return '';
   }
 
   function loadDay() {
     var dateStr = prompt('入荷日を8桁で入力してください(例:20260913)');
     if (!dateStr) return;
-    document.getElementById('status').innerText = '読み込み中...';
-    fetch(API_URL + '?mode=loadDay&dateStr=' + dateStr)
+    setStatus('読み込み中...');
+    fetch(API_URL + '?mode=loadDay&dateStr=' + encodeURIComponent(dateStr))
       .then(function(res) { return res.json(); })
       .then(function(res) {
         if (!res.found) {
-          document.getElementById('status').innerText = res.message;
+          setStatus(res.message);
           return;
         }
         dayItems = res.items;
         dayLoaded = true;
-        document.getElementById('status').innerText = '読み込み完了(' + Object.keys(dayItems).length + '件)。スキャンを開始してください';
+        setStatus('読み込み完了(' + Object.keys(dayItems).length + '件)。スキャンを開始してください');
+      })
+      .catch(function(err) {
+        setStatus('通信エラー: ' + err);
       });
   }
 
+  // ---------- カメラ ----------
   function toggleScanner() {
     if (scanning) { stopScanner(); } else { startScanner(); }
   }
 
   function startScanner() {
-    html5QrCode = new Html5Qrcode("reader");
+    var msg = checkRequired();
+    if (msg) { setStatus(msg); feedback(false); return; }
+
+    // 音はボタンを押した時に準備しないとiPhoneで鳴らない
+    try {
+      if (!audioCtx) {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    } catch (e) {}
+
+    if (!html5QrCode) {
+      html5QrCode = new Html5Qrcode("reader", {
+        formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE], // QRだけを探す(速くなる)
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+        verbose: false
+      });
+    }
+
     html5QrCode.start(
       { facingMode: "environment" },
       {
-        fps: 10,
-        qrbox: 260,
+        fps: 15,
+        // 読み取り枠を画面の7割に広げる(狙いやすくする)
+        qrbox: function(w, h) {
+          var size = Math.floor(Math.min(w, h) * 0.7);
+          return { width: size, height: size };
+        },
         videoConstraints: {
           facingMode: "environment",
           width: { ideal: 1920 },
-          height: { ideal: 1080 }
+          height: { ideal: 1080 },
+          advanced: [{ focusMode: "continuous" }]
         }
       },
       onScanSuccess
     ).then(function() {
       scanning = true;
       document.getElementById('scanBtn').innerText = '📷 カメラを停止';
+      setupZoom();
     }).catch(function(err) {
-      document.getElementById('status').innerText = 'カメラを起動できません: ' + err;
+      setStatus('カメラを起動できません: ' + err);
     });
   }
 
   function stopScanner() {
-    if (html5QrCode) {
+    if (html5QrCode && scanning) {
       html5QrCode.stop().then(function() {
         scanning = false;
         document.getElementById('scanBtn').innerText = '📷 カメラでスキャン開始';
+        document.getElementById('zoomBox').classList.add('hidden');
       });
     }
   }
 
+  // ズームに対応している端末だけ、ズーム選択を表示する
+  // (iPhone 15 Pro などは近づけるとピントが合わないため、ズームして離して読む)
+  function setupZoom() {
+    zoomFeature = null;
+    try {
+      var caps = html5QrCode.getRunningTrackCameraCapabilities();
+      var z = caps.zoomFeature();
+      if (!z.isSupported()) return;
+      zoomFeature = z;
+      var min = z.min(), max = z.max();
+      var sel = document.getElementById('zoom');
+      sel.innerHTML = '';
+      [1, 1.5, 2, 3].forEach(function(v) {
+        if (v < min || v > max) return;
+        var opt = document.createElement('option');
+        opt.value = v; opt.text = v + '倍';
+        sel.appendChild(opt);
+      });
+      if (!sel.options.length) return;
+      var saved = 2;
+      try { saved = parseFloat(localStorage.getItem('scanZoom')) || 2; } catch (e) {}
+      if (saved < min || saved > max) saved = min;
+      sel.value = String(saved);
+      if (sel.value === '') sel.selectedIndex = 0;
+      applyZoom(parseFloat(sel.value));
+      document.getElementById('zoomBox').classList.remove('hidden');
+    } catch (e) {
+      // ズーム非対応の端末・ブラウザでは何もしない
+    }
+  }
+
+  function applyZoom(v) {
+    if (!zoomFeature) return;
+    try {
+      zoomFeature.apply(v);
+      try { localStorage.setItem('scanZoom', String(v)); } catch (e) {}
+    } catch (e) {}
+  }
+
+  // ---------- 読み取り ----------
   function onScanSuccess(decodedText) {
     var now = Date.now();
     if (decodedText === lastScanned && (now - lastScanTime) < 2000) return;
@@ -140,40 +289,61 @@
     lastScanTime = now;
 
     var lotId = extractLotId(decodedText);
+    var action = document.getElementById('action').value;
+    var key = action + '|' + lotId;
+
+    // 同じQRにカメラを向けたままでも二重登録しない
+    if (doneKeys[key]) {
+      setStatus('⚠ このロットIDは既に' + action + '登録済みです: ' + lotId);
+      feedback(false);
+      return;
+    }
+    if (pendingKeys[key]) return;
+
     document.getElementById('lotId').value = lotId;
     currentLotId = lotId;
-    var action = document.getElementById('action').value;
 
     if (action === '入荷') {
       if (!dayLoaded) {
-        document.getElementById('status').innerText = '先に「本日の入荷データを読み込む」を押してください';
-        return;
-      }
-      if (registeredIds[lotId]) {
-        document.getElementById('status').innerText = '⚠ このロットIDは既に登録済みです: ' + lotId;
+        setStatus('先に「本日の入荷データを読み込む」を押してください');
+        feedback(false);
         return;
       }
       var item = dayItems[lotId];
       if (!item) {
-        document.getElementById('status').innerText = '該当するロットIDが見つかりません: ' + lotId;
+        setStatus('該当するロットIDが見つかりません: ' + lotId);
+        feedback(false);
         return;
       }
       document.getElementById('itemName').value = item.itemName;
       document.getElementById('qty').value = item.qty;
       document.getElementById('editFields').classList.remove('hidden');
-      document.getElementById('status').innerText = '内容を確認して「登録」を押してください';
+      setStatus('内容を確認して「登録」を押してください');
+      feedback(true);
     } else {
-      document.getElementById('status').innerText = '登録中...';
+      var msg = checkRequired();
+      if (msg) { setStatus(msg); feedback(false); return; }
+      feedback(true);
       submitEntry();
     }
   }
 
+  // QRの中身からロットIDを取り出す
+  // ・今のQR(GoogleフォームのURL) → entry.1625106833 の値
+  // ・短いURLのQR(例:https://〇〇/q/?id=L000123 や https://〇〇/q/?L000123)
+  // ・ロットIDだけのQR
   function extractLotId(text) {
+    text = String(text).trim();
     try {
       var url = new URL(text);
       var params = new URLSearchParams(url.search);
-      var val = params.get('entry.1625106833');
-      return val || text;
+      var val = params.get('entry.1625106833') || params.get('id') || params.get('lot');
+      if (val) return val.trim();
+      var q = url.search.replace(/^\?/, '');
+      if (q && q.indexOf('=') === -1) return decodeURIComponent(q).trim();
+      var parts = url.pathname.split('/').filter(function(p) { return p; });
+      if (parts.length) return decodeURIComponent(parts[parts.length - 1]).trim();
+      return text;
     } catch (e) {
       return text;
     }
@@ -185,73 +355,146 @@
     currentLotId = lotId;
     var action = document.getElementById('action').value;
 
-    document.getElementById('status').innerText = '検索中...';
+    if (action !== '入荷') {
+      var msg = checkRequired();
+      if (msg) { setStatus(msg); feedback(false); return; }
+    }
+
+    setStatus('検索中...');
     var url = API_URL + '?mode=lookup&lotId=' + encodeURIComponent(lotId) + '&action=' + encodeURIComponent(action);
 
     fetch(url)
       .then(function(res) { return res.json(); })
       .then(function(res) {
         if (!res.found) {
-          document.getElementById('status').innerText = '該当するロットIDが見つかりません: ' + lotId;
+          setStatus('該当するロットIDが見つかりません: ' + lotId);
           document.getElementById('editFields').classList.add('hidden');
+          feedback(false);
           return;
         }
         if (action === '入荷') {
           document.getElementById('itemName').value = res.itemName;
           document.getElementById('qty').value = res.qty;
           document.getElementById('editFields').classList.remove('hidden');
-          document.getElementById('status').innerText = '内容を確認して「登録」を押してください';
+          setStatus('内容を確認して「登録」を押してください');
         } else {
-          document.getElementById('status').innerText = res.itemName + '(' + lotId + ')を' + action + '登録します';
+          setStatus(res.itemName + '(' + lotId + ')を' + action + '登録します');
           submitEntry();
         }
       })
       .catch(function(err) {
-        document.getElementById('status').innerText = '通信エラー: ' + err;
+        setStatus('通信エラー: ' + err);
       });
+  }
+
+  // ---------- 登録 ----------
+  function buildPayload(lotId) {
+    var action = document.getElementById('action').value;
+    var isShip = (action === '消化');
+    return {
+      mode: 'submit',
+      action: action,
+      lotId: lotId,
+      staff: document.getElementById('staff').value.trim(),
+      // 消化の時は倉庫・ロケーションを送らない(前の入力が残っていても台帳に書かれないように)
+      warehouse: isShip ? '' : document.getElementById('warehouse').value,
+      location: isShip ? '' : document.getElementById('location').value.trim(),
+      // 出荷先は消化の時だけ送る(任意・空欄可)
+      shipTo: isShip ? document.getElementById('shipTo').value.trim() : '',
+      itemName: action === '入荷' ? document.getElementById('itemName').value : '',
+      qty: action === '入荷' ? document.getElementById('qty').value : ''
+    };
   }
 
   function submitEntry() {
-    var action = document.getElementById('action').value;
-    var params = new URLSearchParams({
-      mode: 'submit',
-      action: action,
-      lotId: currentLotId,
-      staff: document.getElementById('staff').value,
-      warehouse: document.getElementById('warehouse').value,
-      location: document.getElementById('location').value,
-      itemName: document.getElementById('itemName') ? document.getElementById('itemName').value : '',
-      qty: document.getElementById('qty') ? document.getElementById('qty').value : ''
-    });
+    if (!currentLotId) return;
+    var payload = buildPayload(currentLotId);
+    sendPayload(payload);
+    document.getElementById('lotId').value = '';
+    document.getElementById('editFields').classList.add('hidden');
+  }
 
-    document.getElementById('status').innerText = '登録中...';
-    fetch(API_URL + '?' + params.toString())
+  function sendPayload(payload) {
+    var key = payload.action + '|' + payload.lotId;
+    pendingKeys[key] = true;
+    setStatus('登録中...(' + payload.lotId + ')');
+
+    return fetch(API_URL + '?' + new URLSearchParams(payload).toString())
       .then(function(res) { return res.json(); })
       .then(function(res) {
+        delete pendingKeys[key];
         if (res.success) {
-          if (action === '入荷') {
-            registeredIds[currentLotId] = true;
-          }
+          doneKeys[key] = true;
           processedCount++;
           document.getElementById('counter').innerText = processedCount;
           var expected = document.getElementById('expected').value;
-          if (expected && parseInt(processedCount) === parseInt(expected)) {
-            document.getElementById('status').innerText = '予定数(' + expected + '件)に到達しました';
+          if (expected && processedCount === parseInt(expected, 10)) {
+            setStatus('予定数(' + expected + '件)に到達しました');
           } else if (expected) {
-            document.getElementById('status').innerText = '登録完了(' + processedCount + '/' + expected + '件)';
+            setStatus('登録完了(' + processedCount + '/' + expected + '件)');
           } else {
-            document.getElementById('status').innerText = '登録完了';
+            setStatus('登録完了: ' + payload.lotId);
           }
         } else {
-          document.getElementById('status').innerText = 'エラー: ' + res.message;
+          setStatus('エラー: ' + res.message);
+          addFailed(payload, res.message);
         }
-        document.getElementById('lotId').value = '';
-        document.getElementById('editFields').classList.add('hidden');
       })
       .catch(function(err) {
-        document.getElementById('status').innerText = '通信エラー: ' + err;
+        delete pendingKeys[key];
+        setStatus('通信エラー: ' + err);
+        addFailed(payload, '通信エラー');
       });
   }
+
+  // ---------- 失敗した登録を残して再送信できるようにする ----------
+  function addFailed(payload, reason) {
+    for (var i = 0; i < failed.length; i++) {
+      if (failed[i].payload.action === payload.action && failed[i].payload.lotId === payload.lotId) {
+        failed[i].reason = reason;
+        renderFailed();
+        feedback(false);
+        return;
+      }
+    }
+    failed.push({ payload: payload, reason: reason });
+    renderFailed();
+    feedback(false);
+  }
+
+  function renderFailed() {
+    var box = document.getElementById('failBox');
+    var list = document.getElementById('failList');
+    list.innerHTML = '';
+    failed.forEach(function(f) {
+      var li = document.createElement('li');
+      li.innerText = f.payload.action + ':' + f.payload.lotId + '(' + f.reason + ')';
+      list.appendChild(li);
+    });
+    document.getElementById('failCount').innerText = failed.length;
+    box.classList.toggle('hidden', failed.length === 0);
+  }
+
+  function retryFailed() {
+    var items = failed;
+    failed = [];
+    renderFailed();
+    var chain = Promise.resolve();
+    items.forEach(function(f) {
+      chain = chain.then(function() { return sendPayload(f.payload); });
+    });
+    chain.then(function() {
+      if (!failed.length) setStatus('再送信がすべて完了しました');
+    });
+  }
+
+  // 失敗が残ったままページを閉じようとしたら警告する
+  window.addEventListener('beforeunload', function(e) {
+    if (failed.length || Object.keys(pendingKeys).length) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
 </script>
 </body>
 </html>
