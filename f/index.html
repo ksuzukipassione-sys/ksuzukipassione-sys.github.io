@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>フォームへ移動中…</title>
+  <script>
+    // ===== 設定 =====
+    // 振り分け表のQRと同じフォーム・同じ3か所(入荷・移動・消化の各セクション)にロットIDを入れる
+    var FORM_BASE = 'https://docs.google.com/forms/d/e/1FAIpQLSf-oz9bvKZ9o4jQFyDARIVqZX5nYyYmVr3ryUXmTgncBtm-xg/viewform?usp=pp_url';
+    var ENTRY_IDS = ['entry.1625106833', 'entry.192830853', 'entry.1378712875'];
+    // =================
+
+    // 受け付けるQRの中身
+    //   …/f/?LOT-20260913-001
+    //   …/f/?id=LOT-20260913-001
+    function getLotId() {
+      var q = location.search.replace(/^\?/, '');
+      if (!q) return '';
+      var m = q.match(/(?:^|&)(?:id|lot)=([^&]*)/);
+      var v = m ? m[1] : (q.indexOf('=') === -1 ? q : '');
+      try { v = decodeURIComponent(v); } catch (e) {}
+      return v.trim();
+    }
+
+    var lotId = getLotId();
+    if (lotId) {
+      var url = FORM_BASE;
+      for (var i = 0; i < ENTRY_IDS.length; i++) {
+        url += '&' + ENTRY_IDS[i] + '=' + encodeURIComponent(lotId);
+      }
+      location.replace(url);
+    }
+  </script>
+  <style>
+    body { font-family: Arial, sans-serif; padding: 24px; font-size: 18px; text-align: center; }
+  </style>
+</head>
+<body>
+  <p id="msg">フォームへ移動しています…<br>Opening the form…</p>
+  <script>
+    if (!lotId) {
+      document.getElementById('msg').innerHTML =
+        'ロットIDが読み取れませんでした。<br>QRをもう一度読み取ってください。<br><br>' +
+        'Lot ID not found. Please scan the QR code again.';
+    }
+  </script>
+</body>
+</html>
